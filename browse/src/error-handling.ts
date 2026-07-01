@@ -27,12 +27,16 @@ export function safeUnlinkQuiet(filePath: string): void {
 
 // ─── Process ───────────────────────────────────────────────────
 
-/** Send a signal to a process, ignoring ESRCH (already dead). Rethrows other errors. */
+/** Send a signal to a process, ignoring ESRCH (already dead) and EPERM
+ * (exists but unsignalable — another uid). Kill paths are best-effort
+ * teardown: with isProcessAlive treating EPERM as alive, rethrowing EPERM
+ * here would crash restart/connect/disconnect on a stale or foreign
+ * state-file pid instead of skipping the unkillable process. */
 export function safeKill(pid: number, signal: NodeJS.Signals | number): void {
   try {
     process.kill(pid, signal);
   } catch (err: any) {
-    if (err?.code !== 'ESRCH') throw err;
+    if (err?.code !== 'ESRCH' && err?.code !== 'EPERM') throw err;
   }
 }
 

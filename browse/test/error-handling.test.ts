@@ -34,6 +34,14 @@ describe('safeKill', () => {
     // PID 99999999 is extremely unlikely to exist
     expect(() => safeKill(99999999, 0)).not.toThrow();
   });
+
+  test('ignores EPERM (process exists but is unsignalable)', () => {
+    // PID 1 is root-owned; signal 0 from an unprivileged process throws
+    // EPERM. Kill paths must skip it, not crash — isProcessAlive reports
+    // such a process as alive, so safeKill is now reachable with it.
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+    expect(() => safeKill(1, 0)).not.toThrow();
+  });
 });
 
 describe('isProcessAlive', () => {
