@@ -34,6 +34,7 @@ import { resolveConfig } from '../src/config';
 // not exist (negative PID rejected by the OS).
 
 const stateDir = resolveConfig().stateDir;
+const STATE_FILE = resolveConfig().stateFile;
 const PORT_FILE = path.join(stateDir, 'terminal-port');
 const TOKEN_FILE = path.join(stateDir, 'terminal-internal-token');
 const AGENT_RECORD_FILE = path.join(stateDir, 'terminal-agent-pid');
@@ -133,11 +134,13 @@ describe('buildFetchHandler ownsTerminalAgent gate', () => {
   let realPortBackup: string | null = null;
   let realTokenBackup: string | null = null;
   let realAgentRecordBackup: string | null = null;
+  let realStateFileBackup: string | null = null;
 
   beforeAll(() => {
     realPortBackup = readIfExists(PORT_FILE);
     realTokenBackup = readIfExists(TOKEN_FILE);
     realAgentRecordBackup = readIfExists(AGENT_RECORD_FILE);
+    realStateFileBackup = readIfExists(STATE_FILE);
   });
 
   afterAll(() => {
@@ -159,6 +162,12 @@ describe('buildFetchHandler ownsTerminalAgent gate', () => {
     } else {
       try { fs.unlinkSync(AGENT_RECORD_FILE); } catch {}
     }
+    if (realStateFileBackup !== null) {
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(STATE_FILE, realStateFileBackup);
+    } else {
+      try { fs.unlinkSync(STATE_FILE); } catch {}
+    }
   });
 
   beforeEach(() => {
@@ -169,6 +178,9 @@ describe('buildFetchHandler ownsTerminalAgent gate', () => {
     try { fs.unlinkSync(PORT_FILE); } catch {}
     try { fs.unlinkSync(TOKEN_FILE); } catch {}
     try { fs.unlinkSync(AGENT_RECORD_FILE); } catch {}
+    // Remove the state file so ownsStateFile() reads missing → owned, keeping
+    // the unlink-asserting tests deterministic on machines with a live daemon.
+    try { fs.unlinkSync(STATE_FILE); } catch {}
   });
 
   test('1. ownsTerminalAgent:false preserves all three files and sends no signal', async () => {
@@ -211,6 +223,23 @@ describe('buildFetchHandler ownsTerminalAgent gate', () => {
     expect(readIfExists(AGENT_RECORD_FILE)).toBeNull();
     const probes = calls.filter(([pid, sig]) => pid === SENTINEL_DEAD_PID && sig === 0);
     expect(probes.length).toBeGreaterThan(0);
+  });
+
+  test('5. foreign-owned state file preserves terminal files, agent, and state file (daemon takeover)', async () => {
+    writeSentinels();
+    // A newer daemon took over: the state file records ITS pid, not ours.
+    // shutdown() must leave the terminal files, the agent record, and the
+    // state file itself untouched — they are the newer daemon's artifacts.
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ pid: 2147483645, port: 34567 }));
+    const handle = buildFetchHandler(makeMinimalConfig({ ownsTerminalAgent: true }));
+    const calls = await withStubs(async () => {
+      await runShutdown(handle);
+    });
+    expect(readIfExists(PORT_FILE)).toBe(SENTINEL_PORT);
+    expect(readIfExists(TOKEN_FILE)).toBe(SENTINEL_TOKEN);
+    expect(readIfExists(AGENT_RECORD_FILE)).not.toBeNull();
+    expect(readIfExists(STATE_FILE)).not.toBeNull();
+    expect(terminationCalls(calls).length).toBe(0);
   });
 
   test('4. CLI start() call site passes ownsTerminalAgent: true literally (static grep)', () => {

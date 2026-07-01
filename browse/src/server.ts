@@ -45,7 +45,7 @@ import { inspectElement, modifyStyle, resetModifications, getModificationHistory
 // fail posix_spawn on all executables including /bin/bash)
 import { safeUnlink, safeUnlinkQuiet, safeKill } from './error-handling';
 import { readAgentRecord, killAgentByRecord, clearAgentRecord, agentRecordPath, spawnTerminalAgent } from './terminal-agent-control';
-import { isProcessAlive } from './error-handling';
+import { isProcessAlive, ownsParsedState, ownsStateFile } from './error-handling';
 import { sanitizeBody, stripLoneSurrogateEscapes } from './sanitize';
 import { startSocksBridge, testUpstream, type BridgeHandle } from './socks-bridge';
 import { parseProxyConfig, toUpstreamConfig, ProxyConfigError } from './proxy-config';
@@ -1383,7 +1383,7 @@ if (import.meta.main) {
   // Defense-in-depth — primary cleanup is the CLI's stale-state detection via health check.
   if (process.platform === 'win32') {
     process.on('exit', () => {
-      safeUnlinkQuiet(config.stateFile);
+      if (ownsStateFile(config.stateFile)) safeUnlinkQuiet(config.stateFile);
     });
   }
 }
@@ -1392,31 +1392,40 @@ if (import.meta.main) {
 function emergencyCleanup() {
   if (isShuttingDown) return;
   isShuttingDown = true;
+  // A newer daemon may have taken over the state file while this one was
+  // crashing — its Xvfb, profile locks, and state are its live artifacts.
+  // Ownership and xvfbPid extraction MUST come from ONE read: a second read
+  // after the ownership check can return a newer daemon's freshly-written
+  // record, whose self-consistent xvfbPid would pass cleanupXvfb's
+  // cmdline+start-time check and kill the SURVIVOR's Xvfb (while leaking
+  // our own).
+  let state: any = null;
+  try {
+    state = JSON.parse(fs.readFileSync(config.stateFile, 'utf-8'));
+  } catch { /* missing/unparseable — treated as ours, cleanup proceeds */ }
+  if (!ownsParsedState(state)) return;
+
   // Xvfb cleanup MUST happen before state-file deletion. spawnXvfb detaches
   // the child, so without this, an uncaught exception leaves the Xvfb
   // running with no PID record — orphan accumulates and eventually
-  // exhausts the :99-:120 display range. Read the state file FIRST,
-  // call cleanupXvfb (validates cmdline + start-time before kill), THEN
-  // delete the state file.
-  try {
-    if (fs.existsSync(config.stateFile)) {
-      const raw = fs.readFileSync(config.stateFile, 'utf-8');
-      const state = JSON.parse(raw);
-      if (state.xvfbPid && state.xvfbStartTime) {
-        // Lazy import — emergencyCleanup may run on platforms where
-        // ./xvfb's Linux-specific helpers fail to load. Best effort.
-        try {
-          const { cleanupXvfb } = require('./xvfb');
-          cleanupXvfb({
-            pid: state.xvfbPid,
-            startTime: state.xvfbStartTime,
-            display: state.xvfbDisplay || ':99',
-          });
-        } catch { /* best effort */ }
-      }
-    }
-  } catch { /* state file unparseable — fall through to lock + state cleanup */ }
+  // exhausts the :99-:120 display range.
+  if (state?.xvfbPid && state.xvfbStartTime) {
+    // Lazy import — emergencyCleanup may run on platforms where
+    // ./xvfb's Linux-specific helpers fail to load. Best effort.
+    try {
+      const { cleanupXvfb } = require('./xvfb');
+      cleanupXvfb({
+        pid: state.xvfbPid,
+        startTime: state.xvfbStartTime,
+        display: state.xvfbDisplay || ':99',
+      });
+    } catch { /* best effort */ }
+  }
 
+  // cleanupXvfb can block ~1s (ps + wait loop) — long enough for a newer
+  // daemon to take over. Re-check ownership immediately before the
+  // destructive pass, mirroring shutdown()'s late gate.
+  if (!ownsStateFile(config.stateFile)) return;
   // Clean Chromium profile locks via the shared helper (defensive guard
   // refuses to operate on unrecognized profile dirs).
   cleanSingletonLocks(resolveChromiumProfile());
@@ -1584,7 +1593,10 @@ export function buildFetchHandler(cfg: ServerConfig): ServerHandle {
     isShuttingDown = true;
 
     console.log('[browse] Shutting down...');
-    if (ownsTerminalAgent) {
+    // The terminal-agent record lives in the same stateDir as the state
+    // file, so after a takeover it is the NEWER daemon's agent — the same
+    // ownership rule as the state-file cleanup below applies here.
+    if (ownsTerminalAgent && ownsStateFile(config.stateFile)) {
       // Identity-based kill (v1.44+). Replaces the v1.43- `pkill -f
       // terminal-agent\.ts` regex teardown which matched sibling gstack
       // sessions on the same host. Only the PID recorded in
@@ -1612,8 +1624,15 @@ export function buildFetchHandler(cfg: ServerConfig): ServerHandle {
 
     await cfgBrowserManager.close();
 
-    cleanSingletonLocks(resolveChromiumProfile());
-    safeUnlinkQuiet(config.stateFile);
+    // Only clean shared artifacts we still own — a newer daemon may have
+    // rewritten the state file (and be using the profile) while this one
+    // was shutting down. Deleting them here would orphan that daemon.
+    if (ownsStateFile(config.stateFile)) {
+      cleanSingletonLocks(resolveChromiumProfile());
+      safeUnlinkQuiet(config.stateFile);
+    } else {
+      console.log('[browse] State file belongs to a newer daemon — leaving it in place');
+    }
     process.exit(exitCode);
   }
 

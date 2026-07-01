@@ -36,7 +36,10 @@ export function safeKill(pid: number, signal: NodeJS.Signals | number): void {
   }
 }
 
-/** Check if a PID is alive. Pure boolean probe — returns false for ALL errors. */
+/** Check if a PID is alive. Pure boolean probe. EPERM means the process
+ * exists but we lack permission to signal it — that is still "alive";
+ * treating it as dead made ensureServer's headed-server guard skip live
+ * daemons and silently replace them. */
 export function isProcessAlive(pid: number): boolean {
   if (IS_WINDOWS) {
     try {
@@ -52,7 +55,31 @@ export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/** Ownership predicate on an already-parsed state record: true when it
+ * records THIS process (or has no numeric pid). Callers that need the
+ * record's other fields (e.g. xvfbPid) must decide ownership from the SAME
+ * parsed object they extract from — a second file read can race a newer
+ * daemon's write. */
+export function ownsParsedState(state: unknown): boolean {
+  const pid = (state as { pid?: unknown } | null)?.pid;
+  return typeof pid !== 'number' || pid === process.pid;
+}
+
+/** True when the server state file still records THIS process (or is
+ * missing/corrupt). A daemon that outlives its state file — SIGTERM during a
+ * reconnect, late idle shutdown — must NOT delete a state file a newer daemon
+ * has since written: that orphans the newer daemon and every subsequent CLI
+ * call spawns yet another server. Missing/corrupt reads as "ours" so normal
+ * cleanup still proceeds. */
+export function ownsStateFile(stateFile: string): boolean {
+  try {
+    return ownsParsedState(JSON.parse(fs.readFileSync(stateFile, 'utf-8')));
   } catch {
-    return false;
+    return true;
   }
 }
