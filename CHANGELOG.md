@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.58.6.0] - 2026-07-01
+
+## **Your headed browser window stops silently dying when browse daemons collide.**
+
+A browse daemon that outlived its state file — a late idle shutdown, a SIGTERM during reconnect, a crash — used to delete the shared `.gstack/browse.json` on its way out, even when a newer daemon had already taken over. The next `browse` command found no state, silently spawned yet another headless daemon, and the headed window you were watching went dead while orphaned daemons piled up. Every teardown path is now ownership-gated: a daemon only cleans up artifacts that still record its own pid.
+
+### Fixed
+
+- **Daemon shutdown no longer deletes a newer daemon's state file.** Graceful `shutdown()`, crash-path `emergencyCleanup()`, and the Windows exit hook all check state-file ownership (`ownsStateFile`) before unlinking `browse.json` or clearing Chromium profile locks.
+- **A dying daemon no longer kills the survivor's terminal agent or Xvfb.** The terminal-agent teardown and the Xvfb crash-cleanup sit behind the same ownership gate; Xvfb pid extraction and the ownership decision come from a single state-file read, with a re-check right before the destructive pass (the cleanup wait loop is long enough for a takeover to land mid-flight).
+- **Live-but-unsignalable daemons are no longer treated as dead.** `isProcessAlive` returns true on `EPERM`, so the headed-server guard protects daemons the caller can't signal instead of silently replacing them.
+- **`/open-gstack-browser` pre-flight actually kills stale daemons.** The pid/port extraction greps in the skill pre-flight tolerate pretty-printed JSON (`"pid": 1234` with a space), so old daemons are killed instead of orphaned and the Side Panel port is read correctly.
+
 ## [1.58.5.0] - 2026-06-21
 
 ## **A fresh install now lands on a concrete first move, not a dead end.**
